@@ -22,6 +22,9 @@ Column {
   property string perfMode: "auto"
   property bool applying: false
   property bool hasLiveData: false
+  property bool reapplyOnStart: false
+  property bool reapplyOnDrift: false
+  property bool autoNeedsSudo: false
 
   property string stapmLabel: "STAPM sustained"
   property string fastLabel: "PPT fast boost"
@@ -35,6 +38,12 @@ Column {
   property string applyingLabel: "Applying…"
   property string loadLiveLabel: "Load live"
   property string saveCustomLabel: "Save preset"
+  property string automationHeader: "Automation"
+  property string reapplyStartLabel: "Reapply on start"
+  property string reapplyStartDesc: "Apply saved preset silently when shell starts"
+  property string reapplyDriftLabel: "Reapply on wake / drift"
+  property string reapplyDriftDesc: "Restore saved preset after sleep, AC change, or EC reset"
+  property string autoNeedsSudoHint: "Silent reapply requires the passwordless sudoers rule for /usr/bin/ryzenadj."
 
   signal stapmEdited(int value)
   signal fastEdited(int value)
@@ -44,6 +53,8 @@ Column {
   signal applyRequested()
   signal loadLiveRequested()
   signal saveCustomRequested()
+  signal reapplyStartToggled()
+  signal reapplyDriftToggled()
 
   width: parent ? parent.width : implicitWidth
   spacing: Style.space(10)
@@ -172,6 +183,54 @@ Column {
       fontFamily: root.fontFamily
       bordered: true
       onClicked: root.loadLiveRequested()
+    }
+  }
+
+  PanelSeparator { foreground: root.foreground }
+
+  Column {
+    width: parent.width
+    spacing: Style.space(6)
+
+    PanelSectionHeader {
+      text: root.automationHeader.toUpperCase()
+      foreground: root.foreground
+      fontFamily: root.fontFamily
+    }
+
+    Toggle {
+      width: parent.width
+      label: root.reapplyStartLabel
+      description: root.reapplyStartDesc
+      checked: root.reapplyOnStart
+      foreground: root.foreground
+      accent: root.accent
+      fontFamily: root.fontFamily
+      titleSize: Style.font.bodySmall
+      onClicked: root.reapplyStartToggled()
+    }
+
+    Toggle {
+      width: parent.width
+      label: root.reapplyDriftLabel
+      description: root.reapplyDriftDesc
+      checked: root.reapplyOnDrift
+      foreground: root.foreground
+      accent: root.accent
+      fontFamily: root.fontFamily
+      titleSize: Style.font.bodySmall
+      onClicked: root.reapplyDriftToggled()
+    }
+
+    Text {
+      visible: root.autoNeedsSudo && (root.reapplyOnStart || root.reapplyOnDrift)
+      width: parent.width
+      textFormat: Text.PlainText
+      wrapMode: Text.WordWrap
+      text: root.autoNeedsSudoHint
+      color: root.muted
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
     }
   }
 

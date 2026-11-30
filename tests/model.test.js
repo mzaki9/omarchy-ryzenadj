@@ -227,3 +227,23 @@ test("presets, clamping, live matching, and apply spec sanitization", () => {
   assert.equal(spec.presetId.includes("<"), false)
   assert.equal(spec.stapmW, 35)
 })
+
+test("hasLimitDrifted and shouldReapplyForDrift detect drift and respect cooldown", () => {
+  const parsed = Model.parseRyzenAdjOutput(SAMPLE_OUTPUT) // 54 / 65 / 54 / 95
+  const matching = { stapmW: 54, fastW: 65, slowW: 54, tctlC: 95 }
+  const withinTol = { stapmW: 55, fastW: 64, slowW: 53, tctlC: 94 }
+  const powerDrifted = { stapmW: 35, fastW: 65, slowW: 54, tctlC: 95 }
+  const tempDrifted = { stapmW: 54, fastW: 65, slowW: 54, tctlC: 85 }
+
+  assert.equal(Model.hasLimitDrifted(parsed, matching, 2), false)
+  assert.equal(Model.hasLimitDrifted(parsed, withinTol, 2), false)
+  assert.equal(Model.hasLimitDrifted(parsed, powerDrifted, 2), true)
+  assert.equal(Model.hasLimitDrifted(parsed, tempDrifted, 2), true)
+  assert.equal(Model.hasLimitDrifted(null, matching, 2), false)
+  assert.equal(Model.hasLimitDrifted(parsed, null, 2), false)
+
+  assert.equal(Model.shouldReapplyForDrift(parsed, powerDrifted, 0, 50000, 30000), true)
+  assert.equal(Model.shouldReapplyForDrift(parsed, powerDrifted, 40000, 50000, 30000), false)
+  assert.equal(Model.shouldReapplyForDrift(parsed, powerDrifted, 10000, 50000, 30000), true)
+  assert.equal(Model.shouldReapplyForDrift(parsed, matching, 10000, 50000, 30000), false)
+})

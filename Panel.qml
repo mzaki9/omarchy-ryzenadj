@@ -1,6 +1,7 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import Quickshell.Services.UPower
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
@@ -14,8 +15,16 @@ Panel {
   manageIpc: false
 
   readonly property bool showReading: setting("showReading", false) === true
+  readonly property bool reapplyOnStart: setting("reapplyOnStart", false) === true
+  readonly property bool reapplyOnDrift: setting("reapplyOnDrift", false) === true
   readonly property string savedPresetId: String(setting("activePreset", "") || "")
   readonly property var savedCustomPreset: Model.clampPresetValues(setting("customPreset", Model.DEFAULT_CUSTOM_PRESET))
+
+  property bool autoNeedsSudo: false
+  property double lastAutoAttemptMs: 0
+  property int consecutiveDriftFails: 0
+  property double lastWatchdogTickMs: 0
+  property bool lastOnBattery: UPower.onBattery
 
   readonly property var intervalOptions: [1000, 2000, 5000]
   property int intervalIndex: 1
@@ -150,6 +159,8 @@ Panel {
   function applyPresetById(id) {
     var preset = Model.findPresetById(root.presets, id)
     if (!preset) return false
+    root.autoNeedsSudo = false
+    root.consecutiveDriftFails = 0
     root.loadPresetIntoDraft(preset)
     var spec = Model.buildApplySpec(preset, preset.id)
     root.sendApplySpec(spec)
@@ -157,6 +168,8 @@ Panel {
   }
 
   function applyDraftSettings() {
+    root.autoNeedsSudo = false
+    root.consecutiveDriftFails = 0
     var spec = Model.buildApplySpec({
       stapmW: root.draftStapmW,
       fastW: root.draftFastW,
@@ -166,6 +179,50 @@ Panel {
     }, "custom")
     root.saveSettings({ customPreset: Model.clampPresetValues(spec) })
     root.sendApplySpec(spec)
+  }
+
+  function toggleReapplyOnStart() {
+    root.autoNeedsSudo = false
+    root.saveSettings({ reapplyOnStart: !root.reapplyOnStart })
+  }
+
+  function toggleReapplyOnDrift() {
+    root.autoNeedsSudo = false
+    root.consecutiveDriftFails = 0
+    root.lastWatchdogTickMs = Date.now()
+    root.saveSettings({ reapplyOnDrift: !root.reapplyOnDrift })
+  }
+
+  function applyPresetSilent(id, _reason) {
+    var preset = Model.findPresetById(root.presets, id)
+    if (!preset) return
+    var spec = Model.buildApplySpec(preset, preset.id)
+    root.lastAutoAttemptMs = Date.now()
+    if (streamProc.running) {
+      streamProc.write("apply " + JSON.stringify(spec) + "\n")
+      return
+    }
+    if (silentApplyProc.running || applyProc.running) return
+    silentApplyProc.command = ["python3", root.readerScript, "--apply", JSON.stringify(spec)]
+    silentApplyProc.running = true
+  }
+
+  function handleSilentApplyResponse(rawText) {
+    var res = Model.parseHelperPayload(rawText)
+    if (res.needsAuth) {
+      root.autoNeedsSudo = true
+      return
+    }
+    if (res.applied && res.applyOk) {
+      root.autoNeedsSudo = false
+      root.handlePayload(rawText)
+      var targetPreset = Model.findPresetById(root.presets, res.presetId || root.savedPresetId)
+      if (targetPreset && Model.hasLimitDrifted(res.parsed, targetPreset, 2)) {
+        root.consecutiveDriftFails = root.consecutiveDriftFails + 1
+      } else {
+        root.consecutiveDriftFails = 0
+      }
+    }
   }
 
   function handlePayload(rawLine) {
@@ -186,6 +243,18 @@ Panel {
         tempC: res.parsed.coreTempC,
         tempLimitC: res.parsed.coreTempLimitC
       }, 45)
+
+      if (!res.applied && root.reapplyOnDrift && root.savedPresetId !== "" && !root.autoNeedsSudo) {
+        var targetPreset = Model.findPresetById(root.presets, root.savedPresetId)
+        if (targetPreset) {
+          var cd = root.consecutiveDriftFails >= 2 ? 300000 : 30000
+          if (!Model.hasLimitDrifted(res.parsed, targetPreset, 2)) {
+            root.consecutiveDriftFails = 0
+          } else if (Model.shouldReapplyForDrift(res.parsed, targetPreset, root.lastAutoAttemptMs, Date.now(), cd)) {
+            root.applyPresetSilent(root.savedPresetId, "drift")
+          }
+        }
+      }
     } else if (!res.applied) {
       root.errorText = res.error || ""
     }
@@ -343,6 +412,9 @@ Panel {
       coreTempC: root.parsed ? root.parsed.coreTempC : null,
       activePreset: root.effectivePresetId,
       customPreset: root.savedCustomPreset,
+      reapplyOnStart: root.reapplyOnStart,
+      reapplyOnDrift: root.reapplyOnDrift,
+      autoNeedsSudo: root.autoNeedsSudo,
       viewMode: root.viewMode,
       fallback: root.fallback,
       sampleCount: root.history.length
@@ -368,6 +440,8 @@ Panel {
     function toggle() { root.toggle() }
     function refresh() { root.pollNow() }
     function toggleReading() { root.toggleReading() }
+    function toggleReapplyOnStart() { root.toggleReapplyOnStart() }
+    function toggleReapplyOnDrift() { root.toggleReapplyOnDrift() }
     function state(): string { return root.stateIpc() }
     function presets(): string { return root.presetsIpc() }
     function applyPreset(id: string): string { return root.applyPresetIpc(id) }
@@ -375,6 +449,13 @@ Panel {
 
   onOpenedChanged: {
     if (opened) pollNow()
+  }
+
+  Component.onCompleted: {
+    root.lastWatchdogTickMs = Date.now()
+    if (root.reapplyOnStart && root.savedPresetId !== "") {
+      startReapplyTimer.restart()
+    }
   }
 
   Component.onDestruction: {
@@ -398,6 +479,66 @@ Panel {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.handleApplyResponse(text)
+    }
+  }
+
+  Process {
+    id: silentApplyProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.handleSilentApplyResponse(text)
+    }
+  }
+
+  Timer {
+    id: startReapplyTimer
+    interval: 1500
+    repeat: false
+    onTriggered: {
+      if (root.reapplyOnStart && root.savedPresetId !== "") {
+        root.applyPresetSilent(root.savedPresetId, "start")
+      }
+    }
+  }
+
+  Timer {
+    id: wakeDelayTimer
+    interval: 2500
+    repeat: false
+    onTriggered: {
+      if (root.reapplyOnDrift && root.savedPresetId !== "" && !root.autoNeedsSudo) {
+        root.consecutiveDriftFails = 0
+        root.applyPresetSilent(root.savedPresetId, "wake")
+      }
+    }
+  }
+
+  Timer {
+    id: driftTimer
+    interval: 30000
+    running: root.reapplyOnDrift && root.savedPresetId !== "" && !root.paused && !root.autoNeedsSudo
+    repeat: true
+    onTriggered: {
+      var now = Date.now()
+      if (root.lastWatchdogTickMs > 0 && (now - root.lastWatchdogTickMs) > 45000) {
+        root.lastWatchdogTickMs = now
+        wakeDelayTimer.restart()
+        return
+      }
+      root.lastWatchdogTickMs = now
+      if (!root.opened) root.pollNow()
+    }
+  }
+
+  Connections {
+    target: UPower
+    function onOnBatteryChanged() {
+      if (UPower.onBattery !== root.lastOnBattery) {
+        root.lastOnBattery = UPower.onBattery
+        if (root.reapplyOnDrift && root.savedPresetId !== "" && !root.autoNeedsSudo) {
+          wakeDelayTimer.restart()
+        }
+      }
     }
   }
 
@@ -778,41 +919,64 @@ Panel {
         }
 
         // ---------- Tune View ----------
-        TuneView {
+        Flickable {
+          id: tuneFlick
           visible: root.viewMode === "tune"
-          bar: root.bar
-          foreground: root.fg
-          accent: Commons.Color.accent
-          urgent: Commons.Color.urgent
-          muted: Commons.Color.muted
-          fontFamily: root.ff
-          stapmW: root.draftStapmW
-          fastW: root.draftFastW
-          slowW: root.draftSlowW
-          tctlC: root.draftTctlC
-          perfMode: root.draftPerfMode
-          applying: root.applying
-          hasLiveData: root.hasRyzenData
-          stapmLabel: strings.t("tune.stapm")
-          fastLabel: strings.t("tune.fast")
-          slowLabel: strings.t("tune.slow")
-          tctlLabel: strings.t("tune.tctl")
-          perfModeHeader: strings.t("section.perfMode")
-          modeAutoLabel: strings.t("tune.modeAuto")
-          modeSavingLabel: strings.t("tune.modeSaving")
-          modePerfLabel: strings.t("tune.modePerf")
-          applyLabel: strings.t("action.apply")
-          applyingLabel: strings.t("action.applying")
-          loadLiveLabel: strings.t("action.loadCurrent")
-          saveCustomLabel: strings.t("action.saveCustom")
-          onStapmEdited: function(v) { root.draftStapmW = v }
-          onFastEdited: function(v) { root.draftFastW = v }
-          onSlowEdited: function(v) { root.draftSlowW = v }
-          onTctlEdited: function(v) { root.draftTctlC = v }
-          onPerfModeSelected: function(m) { root.draftPerfMode = m }
-          onApplyRequested: root.applyDraftSettings()
-          onSaveCustomRequested: root.saveDraftAsCustomPreset()
-          onLoadLiveRequested: root.loadLiveIntoDraft()
+          width: parent.width
+          height: Math.min(tuneView.implicitHeight, Style.space(420))
+          contentWidth: width
+          contentHeight: tuneView.implicitHeight
+          clip: true
+          boundsBehavior: Flickable.StopAtBounds
+
+          TuneView {
+            id: tuneView
+            width: tuneFlick.width
+            bar: root.bar
+            foreground: root.fg
+            accent: Commons.Color.accent
+            urgent: Commons.Color.urgent
+            muted: Commons.Color.muted
+            fontFamily: root.ff
+            stapmW: root.draftStapmW
+            fastW: root.draftFastW
+            slowW: root.draftSlowW
+            tctlC: root.draftTctlC
+            perfMode: root.draftPerfMode
+            applying: root.applying
+            hasLiveData: root.hasRyzenData
+            reapplyOnStart: root.reapplyOnStart
+            reapplyOnDrift: root.reapplyOnDrift
+            autoNeedsSudo: root.autoNeedsSudo
+            stapmLabel: strings.t("tune.stapm")
+            fastLabel: strings.t("tune.fast")
+            slowLabel: strings.t("tune.slow")
+            tctlLabel: strings.t("tune.tctl")
+            perfModeHeader: strings.t("section.perfMode")
+            modeAutoLabel: strings.t("tune.modeAuto")
+            modeSavingLabel: strings.t("tune.modeSaving")
+            modePerfLabel: strings.t("tune.modePerf")
+            applyLabel: strings.t("action.apply")
+            applyingLabel: strings.t("action.applying")
+            loadLiveLabel: strings.t("action.loadCurrent")
+            saveCustomLabel: strings.t("action.saveCustom")
+            automationHeader: strings.t("section.automation")
+            reapplyStartLabel: strings.t("auto.reapplyStart")
+            reapplyStartDesc: strings.t("auto.reapplyStartDesc")
+            reapplyDriftLabel: strings.t("auto.reapplyDrift")
+            reapplyDriftDesc: strings.t("auto.reapplyDriftDesc")
+            autoNeedsSudoHint: strings.t("auto.needsSudoHint")
+            onStapmEdited: function(v) { root.draftStapmW = v }
+            onFastEdited: function(v) { root.draftFastW = v }
+            onSlowEdited: function(v) { root.draftSlowW = v }
+            onTctlEdited: function(v) { root.draftTctlC = v }
+            onPerfModeSelected: function(m) { root.draftPerfMode = m }
+            onApplyRequested: root.applyDraftSettings()
+            onSaveCustomRequested: root.saveDraftAsCustomPreset()
+            onLoadLiveRequested: root.loadLiveIntoDraft()
+            onReapplyStartToggled: root.toggleReapplyOnStart()
+            onReapplyDriftToggled: root.toggleReapplyOnDrift()
+          }
         }
 
         // ---------- Locked / Auth View ----------

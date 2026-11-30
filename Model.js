@@ -367,6 +367,38 @@ function buildApplySpec(values, presetId) {
   }
 }
 
+function hasLimitDrifted(parsed, preset, tolerance) {
+  var tol = (typeof tolerance === "number" && isFinite(tolerance) && tolerance >= 0) ? tolerance : 2
+  if (!parsed || !parsed.byName || !preset) return false
+  var byName = parsed.byName
+  var pairs = [
+    ["STAPM LIMIT", preset.stapmW],
+    ["PPT LIMIT FAST", preset.fastW],
+    ["PPT LIMIT SLOW", preset.slowW],
+    ["THM LIMIT CORE", preset.tctlC]
+  ]
+  var checked = 0
+  for (var i = 0; i < pairs.length; i++) {
+    var entry = byName[pairs[i][0]]
+    var expected = pairs[i][1]
+    if (!entry || entry.value === null || !isFinite(entry.value) || typeof expected !== "number" || !isFinite(expected)) {
+      continue
+    }
+    checked++
+    if (Math.abs(entry.value - expected) > tol) return true
+  }
+  return checked > 0 ? false : false
+}
+
+function shouldReapplyForDrift(parsed, preset, lastAttemptMs, nowMs, cooldownMs) {
+  var cd = (typeof cooldownMs === "number" && isFinite(cooldownMs) && cooldownMs > 0) ? cooldownMs : 30000
+  if (!parsed || !preset) return false
+  if (typeof lastAttemptMs === "number" && lastAttemptMs > 0 && typeof nowMs === "number" && (nowMs - lastAttemptMs) < cd) {
+    return false
+  }
+  return hasLimitDrifted(parsed, preset, 2)
+}
+
 function appendHistory(history, sample, maxPoints) {
   var cap = (typeof maxPoints === "number" && maxPoints > 0) ? maxPoints : 45
   var list = Array.isArray(history) ? history.slice() : []
@@ -468,6 +500,8 @@ if (typeof module !== "undefined") {
     matchActivePreset: matchActivePreset,
     extractLiveLimits: extractLiveLimits,
     buildApplySpec: buildApplySpec,
+    hasLimitDrifted: hasLimitDrifted,
+    shouldReapplyForDrift: shouldReapplyForDrift,
     appendHistory: appendHistory,
     computeSeriesStats: computeSeriesStats,
     formatBarReading: formatBarReading,
