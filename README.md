@@ -1,8 +1,8 @@
-# RyzenAdj
+# Oma - RyzenAdj
 
 Minimal Omarchy Shell bar widget to visualize and tune AMD Ryzen power limits, thermals, and VRM currents via `ryzenadj`.
 
-![RyzenAdj preview](preview.png)
+![Oma - RyzenAdj preview](preview.png)
 
 ## Requirements
 
@@ -21,8 +21,8 @@ omarchy plugin add https://github.com/mzaki9/omarchy-ryzenadj.git --enable
 Optional bar placement and visibility:
 
 ```sh
-omarchy bar move robot.ryzenadj --before omarchy.power
-omarchy bar set robot.ryzenadj hideUntilHover false
+omarchy bar move io.github.mzaki9.oma-ryzenadj --before omarchy.power
+omarchy bar set io.github.mzaki9.oma-ryzenadj hideUntilHover false
 ```
 
 ## Passwordless sudo (optional)
@@ -49,15 +49,15 @@ sudo chmod 0440 /etc/sudoers.d/ryzenadj-info
 - `1`–`5`: Apply preset (`Silent`..`Custom`) · `t`: Tune view · `v`: Cycle view · `g`: Cycle chart · `r`: Refresh · `Space`: Pause/Resume · `Esc`: Close
 
 ```sh
-omarchy-shell robot.ryzenadj presets
-omarchy-shell robot.ryzenadj applyPreset balanced
-omarchy-shell robot.ryzenadj state
+omarchy-shell io.github.mzaki9.oma-ryzenadj presets
+omarchy-shell io.github.mzaki9.oma-ryzenadj applyPreset balanced
+omarchy-shell io.github.mzaki9.oma-ryzenadj state
 ```
 
 ## Cleanup
 
 ```sh
-omarchy plugin remove robot.ryzenadj --yes
+omarchy plugin remove io.github.mzaki9.oma-ryzenadj --yes
 sudo rm -f /etc/sudoers.d/ryzenadj-info
 yay -Rns ryzenadj   # optional
 ```

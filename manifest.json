@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
-  "id": "robot.ryzenadj",
-  "name": "RyzenAdj",
+  "id": "io.github.mzaki9.oma-ryzenadj",
+  "name": "Oma - RyzenAdj",
   "version": "1.0.0",
-  "author": "robot",
+  "author": "mzaki9",
   "description": "Visualize AMD Ryzen power limits, thermals, VRM currents, and boost metrics via ryzenadj",
   "kinds": [
     "bar-widget"
@@ -12,7 +12,7 @@
     "barWidget": "Panel.qml"
   },
   "barWidget": {
-    "displayName": "RyzenAdj",
+    "displayName": "Oma - RyzenAdj",
     "description": "Live AMD Ryzen power, thermal, and VRM telemetry from ryzenadj",
     "category": "System",
     "allowMultiple": false,

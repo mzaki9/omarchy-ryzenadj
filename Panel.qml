@@ -10,8 +10,8 @@ import "Model.js" as Model
 // RyzenAdj visualizer bar widget, 1-click presets, and interactive Tune panel.
 Panel {
   id: root
-  moduleName: "robot.ryzenadj"
-  ipcTarget: "robot.ryzenadj"
+  moduleName: "io.github.mzaki9.oma-ryzenadj"
+  ipcTarget: "io.github.mzaki9.oma-ryzenadj"
   manageIpc: false
 
   readonly property bool showReading: setting("showReading", false) === true
@@ -431,7 +431,7 @@ Panel {
   }
 
   ShellIpc {
-    target: "robot.ryzenadj"
+    target: "io.github.mzaki9.oma-ryzenadj"
 
     function open() { root.open() }
     function close() { root.close() }

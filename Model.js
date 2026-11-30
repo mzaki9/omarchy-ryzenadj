@@ -1,4 +1,4 @@
-// Pure JS telemetry parser, gauge normalizer, and history helpers for robot.ryzenadj.
+// Pure JS telemetry parser, gauge normalizer, and history helpers for io.github.mzaki9.oma-ryzenadj.
 // Compatible with both QML (`import "Model.js" as Model`) and Node.js (`require`).
 
 var MAX_OUTPUT_CHARS = 65536
@@ -473,15 +473,15 @@ function formatBarTooltip(parsed, fallback, mode, needsAuth, formatNumberFn, tFn
   if (parsed && (parsed.packagePowerW !== null || parsed.coreTempC !== null)) {
     var pStr = parsed.packagePowerW !== null ? _formatNum(parsed.packagePowerW, 1, formatNumberFn) : "—"
     var cStr = parsed.coreTempC !== null ? _formatNum(parsed.coreTempC, 1, formatNumberFn) : "—"
-    var tpl = t("tooltip.live", "RyzenAdj · %1 W · %2 °C")
+    var tpl = t("tooltip.live", "Oma - RyzenAdj · %1 W · %2 °C")
     return neutralizeMarkup(tpl.replace("%1", pStr).replace("%2", cStr), 120)
   }
   if (fallback && typeof fallback.cpuTempC === "number" && isFinite(fallback.cpuTempC)) {
     var fbStr = _formatNum(fallback.cpuTempC, 1, formatNumberFn)
-    var fbTpl = t("tooltip.fallback", "RyzenAdj · %1 °C (locked)")
+    var fbTpl = t("tooltip.fallback", "Oma - RyzenAdj · %1 °C (locked)")
     return neutralizeMarkup(fbTpl.replace("%1", fbStr), 120)
   }
-  return neutralizeMarkup(t("tooltip.locked", "RyzenAdj · Locked (click to unlock)"), 120)
+  return neutralizeMarkup(t("tooltip.locked", "Oma - RyzenAdj · Locked (click to unlock)"), 120)
 }
 
 if (typeof module !== "undefined") {

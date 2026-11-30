@@ -1,5 +1,5 @@
 {
-  "title": "RyzenAdj",
+  "title": "Oma - RyzenAdj",
   "subtitle.locked": "Root access required for SMU telemetry",
   "subtitle.unavailable": "ryzenadj binary not found",
   "subtitle.meta": "%1 · SMU %2 · PM %3",
@@ -74,7 +74,7 @@
   "table.empty": "No PM table rows available",
   "time.stapm": "STAPM τ",
   "time.slowPpt": "Slow τ",
-  "tooltip.locked": "RyzenAdj · Locked (click to unlock)",
-  "tooltip.live": "RyzenAdj · %1 W · %2 °C",
-  "tooltip.fallback": "RyzenAdj · %1 °C (locked)"
+  "tooltip.locked": "Oma - RyzenAdj · Locked (click to unlock)",
+  "tooltip.live": "Oma - RyzenAdj · %1 W · %2 °C",
+  "tooltip.fallback": "Oma - RyzenAdj · %1 °C (locked)"
 }
