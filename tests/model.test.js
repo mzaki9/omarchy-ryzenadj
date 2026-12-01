@@ -175,8 +175,9 @@ test("parseHelperPayload handles live, locked, and corrupt JSON lines", () => {
     ok: true,
     applied: true,
     applyOk: true,
+    helperInstalled: true,
     presetId: "balanced",
-    mode: "pkexec",
+    mode: "helper",
     output: SAMPLE_OUTPUT,
     fallback: { cpuTempC: 76.5 },
     ts: 100000
@@ -184,6 +185,7 @@ test("parseHelperPayload handles live, locked, and corrupt JSON lines", () => {
   const applied = Model.parseHelperPayload(appliedJson)
   assert.equal(applied.applied, true)
   assert.equal(applied.applyOk, true)
+  assert.equal(applied.helperInstalled, true)
   assert.equal(applied.presetId, "balanced")
 })
 
@@ -246,4 +248,28 @@ test("hasLimitDrifted and shouldReapplyForDrift detect drift and respect cooldow
   assert.equal(Model.shouldReapplyForDrift(parsed, powerDrifted, 40000, 50000, 30000), false)
   assert.equal(Model.shouldReapplyForDrift(parsed, powerDrifted, 10000, 50000, 30000), true)
   assert.equal(Model.shouldReapplyForDrift(parsed, matching, 10000, 50000, 30000), false)
+})
+
+test("buildRyzenAdjArgs and buildHelperApplyArgs produce bounded CLI flags", () => {
+  const args = Model.buildRyzenAdjArgs({ stapmW: 35, fastW: 45, slowW: 40, tctlC: 85, perfMode: "power-saving" })
+  assert.deepEqual(args, [
+    "--stapm-limit=35000",
+    "--fast-limit=45000",
+    "--slow-limit=40000",
+    "--tctl-temp=85",
+    "--power-saving",
+    "-i"
+  ])
+
+  const autoArgs = Model.buildRyzenAdjArgs({ stapmW: 200, fastW: 5, slowW: 50, tctlC: 150, perfMode: "auto" })
+  assert.deepEqual(autoArgs, [
+    "--stapm-limit=100000",
+    "--fast-limit=10000",
+    "--slow-limit=50000",
+    "--tctl-temp=100",
+    "-i"
+  ])
+
+  const helperArgs = Model.buildHelperApplyArgs({ stapmW: 50, fastW: 60, slowW: 54, tctlC: 92, perfMode: "max-performance" })
+  assert.deepEqual(helperArgs, ["apply", "50", "60", "54", "92", "max-performance"])
 })

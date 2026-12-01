@@ -40,7 +40,7 @@ Panel {
   property bool paused: false
   property string viewMode: "gauges" // "gauges" | "table" | "tune"
   property string chartMode: "both"  // "both" | "power" | "temp"
-  property bool streamActive: false
+  property bool helperInstalled: false
   property bool copiedSudoers: false
 
   property int draftStapmW: savedCustomPreset.stapmW
@@ -50,7 +50,8 @@ Panel {
   property string draftPerfMode: savedCustomPreset.perfMode
   property bool applying: false
   property string statusBanner: ""
-  property var pendingApplySpec: null
+  property string pendingPresetId: ""
+  property var pendingApplyValues: null
 
   readonly property var presets: Model.buildPresetList(root.savedCustomPreset)
   readonly property string detectedPresetId: Model.matchActivePreset(root.parsed, root.presets)
@@ -66,11 +67,12 @@ Panel {
   readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
   readonly property string ff: root.bar ? root.bar.fontFamily : Style.font.family
   readonly property string readerScript: Qt.resolvedUrl("ryzenadj-reader.py").toString().replace(/^file:\/\//, "")
+  readonly property string helperDir: Qt.resolvedUrl("helpers").toString().replace(/^file:\/\//, "")
   readonly property string userName: {
     var u = Quickshell.env("USER")
     return (u && u.length > 0) ? u : "robot"
   }
-  readonly property string sudoersCommand: "echo '" + userName + " ALL=(root) NOPASSWD: /usr/bin/ryzenadj' | sudo tee /etc/sudoers.d/ryzenadj-info && sudo chmod 0440 /etc/sudoers.d/ryzenadj-info"
+  readonly property string helperSetupCommand: "sudo install -o root -g root -m 0755 '" + helperDir + "/oma-ryzenadj-helper' /usr/local/libexec/oma-ryzenadj-helper && sudo install -o root -g root -m 0644 '" + helperDir + "/io.github.mzaki9.oma-ryzenadj.policy' /usr/share/polkit-1/actions/io.github.mzaki9.oma-ryzenadj.policy && echo '" + userName + " ALL=(root) NOPASSWD: /usr/local/libexec/oma-ryzenadj-helper' | sudo tee /etc/sudoers.d/oma-ryzenadj-helper && sudo chmod 0440 /etc/sudoers.d/oma-ryzenadj-helper"
 
   Commons.Translations {
     id: strings
@@ -143,16 +145,14 @@ Panel {
     root.showStatusBanner(strings.t("status.savedCustom"))
   }
 
-  function sendApplySpec(spec) {
-    if (!spec) return
+  function sendApplySpec(values, presetId) {
+    if (!values || applyProc.running || pkexecApplyProc.running) return
     root.applying = true
     root.errorText = ""
-    if (streamProc.running) {
-      streamProc.write("apply " + JSON.stringify(spec) + "\n")
-      return
-    }
-    if (applyProc.running) return
-    applyProc.command = ["python3", root.readerScript, "--apply", JSON.stringify(spec)]
+    root.pendingPresetId = String(presetId || "")
+    root.pendingApplyValues = Model.clampPresetValues(values)
+    var spec = Model.buildApplySpec(root.pendingApplyValues, root.pendingPresetId)
+    applyProc.command = ["python3", root.readerScript, "--apply-silent", JSON.stringify(spec)]
     applyProc.running = true
   }
 
@@ -162,23 +162,22 @@ Panel {
     root.autoNeedsSudo = false
     root.consecutiveDriftFails = 0
     root.loadPresetIntoDraft(preset)
-    var spec = Model.buildApplySpec(preset, preset.id)
-    root.sendApplySpec(spec)
+    root.sendApplySpec(preset, preset.id)
     return true
   }
 
   function applyDraftSettings() {
     root.autoNeedsSudo = false
     root.consecutiveDriftFails = 0
-    var spec = Model.buildApplySpec({
+    var values = {
       stapmW: root.draftStapmW,
       fastW: root.draftFastW,
       slowW: root.draftSlowW,
       tctlC: root.draftTctlC,
       perfMode: root.draftPerfMode
-    }, "custom")
-    root.saveSettings({ customPreset: Model.clampPresetValues(spec) })
-    root.sendApplySpec(spec)
+    }
+    root.saveSettings({ customPreset: Model.clampPresetValues(values) })
+    root.sendApplySpec(values, "custom")
   }
 
   function toggleReapplyOnStart() {
@@ -198,17 +197,14 @@ Panel {
     if (!preset) return
     var spec = Model.buildApplySpec(preset, preset.id)
     root.lastAutoAttemptMs = Date.now()
-    if (streamProc.running) {
-      streamProc.write("apply " + JSON.stringify(spec) + "\n")
-      return
-    }
-    if (silentApplyProc.running || applyProc.running) return
-    silentApplyProc.command = ["python3", root.readerScript, "--apply", JSON.stringify(spec)]
+    if (silentApplyProc.running || applyProc.running || pkexecApplyProc.running) return
+    silentApplyProc.command = ["python3", root.readerScript, "--apply-silent", JSON.stringify(spec)]
     silentApplyProc.running = true
   }
 
   function handleSilentApplyResponse(rawText) {
     var res = Model.parseHelperPayload(rawText)
+    root.helperInstalled = res.helperInstalled
     if (res.needsAuth) {
       root.autoNeedsSudo = true
       return
@@ -225,12 +221,30 @@ Panel {
     }
   }
 
+  function recordParsedTelemetry(parsedObj, modeStr) {
+    if (!parsedObj || !Array.isArray(parsedObj.rows) || parsedObj.rows.length === 0) return false
+    root.parsed = parsedObj
+    root.accessMode = modeStr
+    root.needsAuth = false
+    root.errorText = ""
+    root.history = Model.appendHistory(root.history, {
+      ts: Date.now(),
+      powerW: parsedObj.packagePowerW,
+      stapmW: parsedObj.stapmValueW,
+      limitW: parsedObj.stapmLimitW,
+      tempC: parsedObj.coreTempC,
+      tempLimitC: parsedObj.coreTempLimitC
+    }, 45)
+    return true
+  }
+
   function handlePayload(rawLine) {
     var res = Model.parseHelperPayload(rawLine)
     root.fallback = res.fallback || ({})
     root.accessMode = res.mode
     root.needsAuth = res.needsAuth
     root.missingBinary = res.missing
+    root.helperInstalled = res.helperInstalled
 
     if (res.ok && res.parsed) {
       root.parsed = res.parsed
@@ -273,62 +287,39 @@ Panel {
         root.showStatusBanner(strings.t("status.applyFailed").replace("%1", res.error))
       }
     }
-
-    if (streamProc.running && root.pendingApplySpec !== null) {
-      var pending = root.pendingApplySpec
-      root.pendingApplySpec = null
-      streamProc.write("apply " + JSON.stringify(pending) + "\n")
-    }
   }
 
   function handleApplyResponse(rawText) {
     var res = Model.parseHelperPayload(rawText)
-    if (!res.applied && res.needsAuth && !streamProc.running) {
-      var spec = Model.buildApplySpec({
-        stapmW: root.draftStapmW,
-        fastW: root.draftFastW,
-        slowW: root.draftSlowW,
-        tctlC: root.draftTctlC,
-        perfMode: root.draftPerfMode
-      }, res.presetId || root.savedPresetId || "custom")
-      root.pendingApplySpec = spec
-      root.unlockWithPkexec()
+    root.helperInstalled = res.helperInstalled
+    if (!res.applied && res.needsAuth && root.pendingApplyValues !== null) {
+      var vals = root.pendingApplyValues
+      pkexecApplyProc.command = root.helperInstalled
+        ? ["pkexec", "/usr/local/libexec/oma-ryzenadj-helper"].concat(Model.buildHelperApplyArgs(vals))
+        : ["pkexec", "/usr/bin/ryzenadj"].concat(Model.buildRyzenAdjArgs(vals))
+      pkexecApplyProc.stdoutText = ""
+      pkexecApplyProc.stderrText = ""
+      pkexecApplyProc.running = true
       return
     }
     root.applying = false
+    root.pendingApplyValues = null
     root.handlePayload(rawText)
   }
 
-  function handleStreamError(line) {
-    var clean = Model.neutralizeMarkup(line, 180)
-    if (clean !== "") root.errorText = clean
-  }
-
   function pollNow() {
-    if (streamProc.running) {
-      streamProc.write("poll\n")
-      return
-    }
     if (!probeProc.running) probeProc.running = true
   }
 
-  function unlockWithPkexec() {
-    if (streamProc.running) return
+  function readOnceWithPkexec() {
+    if (pkexecReadProc.running || root.missingBinary) return
     root.errorText = ""
-    root.streamActive = true
-    streamProc.running = true
-  }
-
-  function stopStream() {
-    if (!streamProc.running) return
-    root.pendingApplySpec = null
-    root.applying = false
-    streamProc.write("quit\n")
-    streamProc.running = false
-    root.streamActive = false
-    root.parsed = null
-    root.accessMode = "locked"
-    root.needsAuth = true
+    pkexecReadProc.command = root.helperInstalled
+      ? ["pkexec", "/usr/local/libexec/oma-ryzenadj-helper", "info"]
+      : ["pkexec", "/usr/bin/ryzenadj", "-i"]
+    pkexecReadProc.stdoutText = ""
+    pkexecReadProc.stderrText = ""
+    pkexecReadProc.running = true
   }
 
   function togglePause() {
@@ -415,6 +406,7 @@ Panel {
       reapplyOnStart: root.reapplyOnStart,
       reapplyOnDrift: root.reapplyOnDrift,
       autoNeedsSudo: root.autoNeedsSudo,
+      helperInstalled: root.helperInstalled,
       viewMode: root.viewMode,
       fallback: root.fallback,
       sampleCount: root.history.length
@@ -455,13 +447,6 @@ Panel {
     root.lastWatchdogTickMs = Date.now()
     if (root.reapplyOnStart && root.savedPresetId !== "") {
       startReapplyTimer.restart()
-    }
-  }
-
-  Component.onDestruction: {
-    if (streamProc.running) {
-      streamProc.write("quit\n")
-      streamProc.running = false
     }
   }
 
@@ -543,35 +528,77 @@ Panel {
   }
 
   Process {
-    id: streamProc
-    command: ["pkexec", root.readerScript, "--interactive"]
-    stdinEnabled: true
-    stdout: SplitParser {
-      onRead: function(line) { root.handlePayload(line) }
+    id: pkexecReadProc
+    property string stdoutText: ""
+    property string stderrText: ""
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: pkexecReadProc.stdoutText = text
     }
-    stderr: SplitParser {
-      onRead: function(line) { root.handleStreamError(line) }
+    stderr: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: pkexecReadProc.stderrText = text
     }
     onExited: function(code) {
-      root.streamActive = false
-      root.applying = false
-      root.pendingApplySpec = null
-      if (code === 126 || code === 127) {
+      if (code === 0) {
+        var parsedObj = Model.parseRyzenAdjOutput(pkexecReadProc.stdoutText)
+        if (!root.recordParsedTelemetry(parsedObj, "pkexec")) {
+          root.errorText = Model.neutralizeMarkup(pkexecReadProc.stderrText || "No telemetry returned", 180)
+        }
+      } else if (code === 126 || code === 127) {
         root.errorText = strings.t("auth.canceled")
         root.needsAuth = true
+      } else {
+        root.errorText = Model.neutralizeMarkup(pkexecReadProc.stderrText || pkexecReadProc.stdoutText || "ryzenadj failed", 180)
+      }
+    }
+  }
+
+  Process {
+    id: pkexecApplyProc
+    property string stdoutText: ""
+    property string stderrText: ""
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: pkexecApplyProc.stdoutText = text
+    }
+    stderr: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: pkexecApplyProc.stderrText = text
+    }
+    onExited: function(code) {
+      root.applying = false
+      var pid = root.pendingPresetId
+      root.pendingPresetId = ""
+      root.pendingApplyValues = null
+      if (code === 0) {
+        var parsedObj = Model.parseRyzenAdjOutput(pkexecApplyProc.stdoutText)
+        root.recordParsedTelemetry(parsedObj, "pkexec")
+        if (pid !== "") {
+          root.saveSettings({ activePreset: pid })
+          var p = Model.findPresetById(root.presets, pid)
+          root.showStatusBanner(strings.t("status.applied").replace("%1", p ? root.presetLabel(p) : pid))
+        } else {
+          root.showStatusBanner(strings.t("status.applied").replace("%1", "custom"))
+        }
+      } else if (code === 126 || code === 127) {
+        root.showStatusBanner(strings.t("auth.canceled"))
+      } else {
+        var err = Model.neutralizeMarkup(pkexecApplyProc.stderrText || pkexecApplyProc.stdoutText || "ryzenadj failed", 180)
+        root.showStatusBanner(strings.t("status.applyFailed").replace("%1", err))
       }
     }
   }
 
   Process {
     id: copyProc
-    command: ["wl-copy", "--", root.sudoersCommand]
+    command: ["wl-copy", "--", root.helperSetupCommand]
   }
 
   Timer {
     id: pollTimer
     interval: root.pollIntervalMs
-    running: (root.opened || root.showReading) && !root.paused && (!root.needsAuth || root.streamActive)
+    running: (root.opened || root.showReading) && !root.paused && !root.needsAuth && root.accessMode !== "pkexec"
     repeat: true
     onTriggered: root.pollNow()
   }
@@ -638,7 +665,7 @@ Panel {
       onActivateRequested: {
         if (root.viewMode === "tune") root.applyDraftSettings()
         else if (root.hasRyzenData) root.togglePause()
-        else if (root.needsAuth) root.unlockWithPkexec()
+        else if (root.needsAuth) root.readOnceWithPkexec()
       }
       onTextKey: function(t, _mods) {
         if (t === "r" || t === "R") root.pollNow()
@@ -1107,7 +1134,7 @@ Panel {
                   fontFamily: root.ff
                   bordered: true
                   active: true
-                  onClicked: root.unlockWithPkexec()
+                  onClicked: root.readOnceWithPkexec()
                 }
 
                 Button {
@@ -1341,18 +1368,6 @@ Panel {
               bordered: true
               onClicked: root.cycleInterval()
             }
-          }
-
-          Button {
-            visible: root.streamActive
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            text: strings.t("action.lock")
-            fontSize: Style.font.caption
-            foreground: root.fg
-            fontFamily: root.ff
-            bordered: true
-            onClicked: root.stopStream()
           }
         }
       }

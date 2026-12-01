@@ -196,6 +196,10 @@ function parseHelperPayload(line) {
     mode: "error",
     needsAuth: false,
     missing: false,
+    helperInstalled: false,
+    applied: false,
+    applyOk: false,
+    presetId: "",
     error: "Invalid helper payload",
     parsed: null,
     fallback: {},
@@ -227,6 +231,7 @@ function parseHelperPayload(line) {
     mode: neutralizeMarkup(obj.mode || (ok ? "direct" : "error"), 24),
     needsAuth: obj.needsAuth === true,
     missing: obj.missing === true,
+    helperInstalled: obj.helperInstalled === true,
     applied: obj.applied === true,
     applyOk: obj.applyOk === true,
     presetId: neutralizeMarkup(obj.presetId || "", 40),
@@ -367,6 +372,32 @@ function buildApplySpec(values, presetId) {
   }
 }
 
+function buildRyzenAdjArgs(values) {
+  var c = clampPresetValues(values)
+  var args = [
+    "--stapm-limit=" + (c.stapmW * 1000),
+    "--fast-limit=" + (c.fastW * 1000),
+    "--slow-limit=" + (c.slowW * 1000),
+    "--tctl-temp=" + c.tctlC
+  ]
+  if (c.perfMode === "power-saving") args.push("--power-saving")
+  else if (c.perfMode === "max-performance") args.push("--max-performance")
+  args.push("-i")
+  return args
+}
+
+function buildHelperApplyArgs(values) {
+  var c = clampPresetValues(values)
+  return [
+    "apply",
+    String(c.stapmW),
+    String(c.fastW),
+    String(c.slowW),
+    String(c.tctlC),
+    c.perfMode
+  ]
+}
+
 function hasLimitDrifted(parsed, preset, tolerance) {
   var tol = (typeof tolerance === "number" && isFinite(tolerance) && tolerance >= 0) ? tolerance : 2
   if (!parsed || !parsed.byName || !preset) return false
@@ -500,6 +531,8 @@ if (typeof module !== "undefined") {
     matchActivePreset: matchActivePreset,
     extractLiveLimits: extractLiveLimits,
     buildApplySpec: buildApplySpec,
+    buildRyzenAdjArgs: buildRyzenAdjArgs,
+    buildHelperApplyArgs: buildHelperApplyArgs,
     hasLimitDrifted: hasLimitDrifted,
     shouldReapplyForDrift: shouldReapplyForDrift,
     appendHistory: appendHistory,

@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Read and apply AMD RyzenAdj telemetry and unprivileged hwmon baseline sensors."""
+"""Unprivileged telemetry reader and bounded helper dispatcher for Oma - RyzenAdj."""
 
 import glob
 import json
 import os
-import signal
+import stat
 import subprocess
 import sys
 import time
 
 RYZENADJ_BIN = "/usr/bin/ryzenadj"
+TRUSTED_HELPER = "/usr/local/libexec/oma-ryzenadj-helper"
 SUDO_BIN = "/usr/bin/sudo"
 MAX_OUTPUT_BYTES = 65536
 MAX_APPLY_JSON_BYTES = 4096
@@ -22,11 +23,7 @@ LIMIT_BOUNDS = {
     "tctlC": (55, 100),
 }
 
-PERF_MODES = {
-    "auto": None,
-    "power-saving": "--power-saving",
-    "max-performance": "--max-performance",
-}
+PERF_MODES = ("auto", "power-saving", "max-performance")
 
 _PERMISSION_MARKERS = (
     "cannot open /sys/bus/pci",
@@ -35,6 +32,22 @@ _PERMISSION_MARKERS = (
     "pci bus is not writeable",
     "a password is required",
 )
+
+
+def is_trusted_root_executable(path):
+    """Verify helper exists as a root-owned, non-symlink, non-group/world-writable executable."""
+    try:
+        if os.path.islink(path):
+            return False
+        st = os.stat(path)
+        return (
+            stat.S_ISREG(st.st_mode)
+            and st.st_uid == 0
+            and (st.st_mode & 0o022) == 0
+            and (st.st_mode & 0o111) != 0
+        )
+    except OSError:
+        return False
 
 
 def _read_text(path):
@@ -89,8 +102,8 @@ def read_fallback_sensors():
     }
 
 
-def run_ryzenadj(cmd):
-    """Execute a fixed command list safely with bounded output and timeout."""
+def run_cmd(cmd):
+    """Execute a fixed argv list safely with bounded output and timeout."""
     try:
         proc = subprocess.run(
             cmd,
@@ -103,13 +116,13 @@ def run_ryzenadj(cmd):
         err = (proc.stderr or "")[:MAX_OUTPUT_BYTES]
         return proc.returncode, out, err
     except subprocess.TimeoutExpired:
-        return 124, "", "ryzenadj timed out"
+        return 124, "", "command timed out"
     except OSError as exc:
         return 127, "", str(exc)[:240]
 
 
 def is_permission_error(rc, out, err):
-    """Detect whether ryzenadj failed due to missing root/PCI/mem permissions."""
+    """Detect whether execution failed due to missing root/PCI/mem permissions."""
     if rc == 0:
         return False
     combined = f"{out}\n{err}".lower()
@@ -124,34 +137,23 @@ def _short_error(out, err):
 
 
 def validate_apply_spec(spec):
-    """Validate and normalize an apply spec into allowlisted ryzenadj CLI flags."""
+    """Validate and normalize an apply spec into bounded helper arguments."""
     if not isinstance(spec, dict):
         raise ValueError("Apply spec must be a JSON object")
 
-    flags = []
+    defaults = {"stapmW": 35, "fastW": 45, "slowW": 40, "tctlC": 85}
     normalized = {}
-
-    flag_map = (
-        ("stapmW", "--stapm-limit", True),
-        ("fastW", "--fast-limit", True),
-        ("slowW", "--slow-limit", True),
-        ("tctlC", "--tctl-temp", False),
-    )
-
-    for key, cli_flag, is_watts in flag_map:
-        if key not in spec or spec[key] is None:
-            continue
+    for key, (lo, hi) in LIMIT_BOUNDS.items():
+        raw = spec.get(key, defaults[key])
+        if raw is None:
+            raw = defaults[key]
         try:
-            raw_num = float(spec[key])
+            num = float(raw)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"Invalid numeric value for {key}") from exc
-        if raw_num != raw_num:  # NaN check
+        if num != num:
             raise ValueError(f"NaN value for {key}")
-        lo, hi = LIMIT_BOUNDS[key]
-        clamped = max(lo, min(hi, int(round(raw_num))))
-        normalized[key] = clamped
-        arg_val = clamped * 1000 if is_watts else clamped
-        flags.append(f"{cli_flag}={arg_val}")
+        normalized[key] = max(lo, min(hi, int(round(num))))
 
     perf_mode = spec.get("perfMode", "auto")
     if perf_mode is None:
@@ -159,38 +161,57 @@ def validate_apply_spec(spec):
     if not isinstance(perf_mode, str) or perf_mode not in PERF_MODES:
         raise ValueError("Invalid perfMode")
     normalized["perfMode"] = perf_mode
-    perf_flag = PERF_MODES[perf_mode]
-    if perf_flag is not None:
-        flags.append(perf_flag)
 
-    if not flags:
-        raise ValueError("No valid ryzenadj settings provided")
-
-    return flags, normalized
+    helper_args = [
+        "apply",
+        str(normalized["stapmW"]),
+        str(normalized["fastW"]),
+        str(normalized["slowW"]),
+        str(normalized["tctlC"]),
+        perf_mode,
+    ]
+    return helper_args, normalized
 
 
 def probe_once():
-    """Attempt direct or passwordless-sudo ryzenadj -i, falling back cleanly."""
+    """Probe telemetry via trusted root helper, direct access, or read-only sudo."""
     fallback = read_fallback_sensors()
     ts = int(time.time() * 1000)
+    helper_installed = is_trusted_root_executable(TRUSTED_HELPER)
 
     if not os.path.exists(RYZENADJ_BIN):
         return {
             "ok": False,
             "missing": True,
             "needsAuth": False,
+            "helperInstalled": helper_installed,
             "mode": "missing",
             "error": f"ryzenadj binary not found at {RYZENADJ_BIN}",
             "fallback": fallback,
             "ts": ts,
         }
 
-    rc, out, err = run_ryzenadj([RYZENADJ_BIN, "-i"])
+    if helper_installed and os.path.exists(SUDO_BIN):
+        h_rc, h_out, _h_err = run_cmd([SUDO_BIN, "-n", TRUSTED_HELPER, "info"])
+        if h_rc == 0 and "|" in h_out:
+            return {
+                "ok": True,
+                "missing": False,
+                "needsAuth": False,
+                "helperInstalled": True,
+                "mode": "helper",
+                "output": h_out,
+                "fallback": fallback,
+                "ts": ts,
+            }
+
+    rc, out, err = run_cmd([RYZENADJ_BIN, "-i"])
     if rc == 0 and "|" in out:
         return {
             "ok": True,
             "missing": False,
             "needsAuth": False,
+            "helperInstalled": helper_installed,
             "mode": "direct",
             "output": out,
             "fallback": fallback,
@@ -199,13 +220,14 @@ def probe_once():
 
     perm_err = is_permission_error(rc, out, err)
     if perm_err and os.path.exists(SUDO_BIN):
-        s_rc, s_out, s_err = run_ryzenadj([SUDO_BIN, "-n", RYZENADJ_BIN, "-i"])
+        s_rc, s_out, s_err = run_cmd([SUDO_BIN, "-n", RYZENADJ_BIN, "-i"])
         if s_rc == 0 and "|" in s_out:
             return {
                 "ok": True,
                 "missing": False,
                 "needsAuth": False,
-                "mode": "sudo",
+                "helperInstalled": helper_installed,
+                "mode": "sudo-ro",
                 "output": s_out,
                 "fallback": fallback,
                 "ts": ts,
@@ -216,6 +238,7 @@ def probe_once():
                 "ok": False,
                 "missing": False,
                 "needsAuth": False,
+                "helperInstalled": helper_installed,
                 "mode": "error",
                 "error": _short_error(s_out, s_err),
                 "fallback": fallback,
@@ -226,6 +249,7 @@ def probe_once():
         "ok": False,
         "missing": False,
         "needsAuth": perm_err,
+        "helperInstalled": helper_installed,
         "mode": "locked" if perm_err else "error",
         "error": _short_error(out, err),
         "fallback": fallback,
@@ -233,10 +257,11 @@ def probe_once():
     }
 
 
-def apply_once(spec, interactive_root=False):
-    """Validate and apply ryzenadj limits, then read back fresh telemetry."""
+def apply_silent(spec):
+    """Apply bounded limits silently ONLY through the verified root-owned helper."""
     fallback = read_fallback_sensors()
     ts = int(time.time() * 1000)
+    helper_installed = is_trusted_root_executable(TRUSTED_HELPER)
 
     if not os.path.exists(RYZENADJ_BIN):
         return {
@@ -245,6 +270,7 @@ def apply_once(spec, interactive_root=False):
             "applied": False,
             "applyOk": False,
             "needsAuth": False,
+            "helperInstalled": helper_installed,
             "mode": "missing",
             "error": f"ryzenadj binary not found at {RYZENADJ_BIN}",
             "fallback": fallback,
@@ -252,7 +278,7 @@ def apply_once(spec, interactive_root=False):
         }
 
     try:
-        flags, normalized = validate_apply_spec(spec)
+        helper_args, normalized = validate_apply_spec(spec)
     except ValueError as exc:
         return {
             "ok": False,
@@ -260,6 +286,7 @@ def apply_once(spec, interactive_root=False):
             "applied": False,
             "applyOk": False,
             "needsAuth": False,
+            "helperInstalled": helper_installed,
             "mode": "error",
             "error": str(exc)[:200],
             "fallback": fallback,
@@ -267,15 +294,23 @@ def apply_once(spec, interactive_root=False):
         }
 
     preset_id = str(spec.get("presetId", "") or "")[:40]
-    used_mode = "pkexec" if interactive_root else "direct"
-    rc, out, err = run_ryzenadj([RYZENADJ_BIN, *flags])
 
-    if rc != 0 and not interactive_root and is_permission_error(rc, out, err) and os.path.exists(SUDO_BIN):
-        s_rc, s_out, s_err = run_ryzenadj([SUDO_BIN, "-n", RYZENADJ_BIN, *flags])
-        rc, out, err = s_rc, s_out, s_err
-        if rc == 0:
-            used_mode = "sudo"
+    if not helper_installed or not os.path.exists(SUDO_BIN):
+        return {
+            "ok": False,
+            "missing": False,
+            "applied": False,
+            "applyOk": False,
+            "needsAuth": True,
+            "helperInstalled": helper_installed,
+            "mode": "locked",
+            "error": "Root-owned oma-ryzenadj-helper is not installed",
+            "presetId": preset_id,
+            "fallback": fallback,
+            "ts": ts,
+        }
 
+    rc, out, err = run_cmd([SUDO_BIN, "-n", TRUSTED_HELPER, *helper_args])
     if rc != 0:
         perm_err = is_permission_error(rc, out, err)
         return {
@@ -284,6 +319,7 @@ def apply_once(spec, interactive_root=False):
             "applied": False,
             "applyOk": False,
             "needsAuth": perm_err,
+            "helperInstalled": True,
             "mode": "locked" if perm_err else "error",
             "error": _short_error(out, err),
             "presetId": preset_id,
@@ -291,22 +327,19 @@ def apply_once(spec, interactive_root=False):
             "ts": ts,
         }
 
-    # Read back fresh telemetry after applying
-    read_cmd = [SUDO_BIN, "-n", RYZENADJ_BIN, "-i"] if used_mode == "sudo" else [RYZENADJ_BIN, "-i"]
-    r_rc, r_out, r_err = run_ryzenadj(read_cmd)
-    read_ok = r_rc == 0 and "|" in r_out
-
+    read_ok = "|" in out
     return {
         "ok": read_ok,
         "missing": False,
         "applied": True,
         "applyOk": True,
         "needsAuth": False,
-        "mode": used_mode,
+        "helperInstalled": True,
+        "mode": "helper",
         "appliedSpec": normalized,
         "presetId": preset_id,
-        "output": r_out if read_ok else "",
-        "error": "" if read_ok else _short_error(r_out, r_err),
+        "output": out if read_ok else "",
+        "error": "" if read_ok else "No telemetry returned after apply",
         "fallback": fallback,
         "ts": ts,
     }
@@ -323,100 +356,15 @@ def _parse_apply_json(raw_json):
     return json.loads(raw_json)
 
 
-def run_interactive():
-    """Long-lived root helper loop driven via stdin commands ('poll', 'apply <json>', 'quit')."""
-    running = True
-
-    def _handle_signal(_signum, _frame):
-        nonlocal running
-        running = False
-
-    signal.signal(signal.SIGTERM, _handle_signal)
-    signal.signal(signal.SIGINT, _handle_signal)
-
-    def emit_snapshot():
-        fallback = read_fallback_sensors()
-        ts = int(time.time() * 1000)
-        if not os.path.exists(RYZENADJ_BIN):
-            _emit_json({
-                "ok": False,
-                "missing": True,
-                "needsAuth": False,
-                "mode": "missing",
-                "error": f"ryzenadj binary not found at {RYZENADJ_BIN}",
-                "fallback": fallback,
-                "ts": ts,
-            })
-            return
-
-        rc, out, err = run_ryzenadj([RYZENADJ_BIN, "-i"])
-        if rc == 0 and "|" in out:
-            _emit_json({
-                "ok": True,
-                "missing": False,
-                "needsAuth": False,
-                "mode": "pkexec",
-                "output": out,
-                "fallback": fallback,
-                "ts": ts,
-            })
-        else:
-            _emit_json({
-                "ok": False,
-                "missing": False,
-                "needsAuth": False,
-                "mode": "error",
-                "error": _short_error(out, err),
-                "fallback": fallback,
-                "ts": ts,
-            })
-
-    emit_snapshot()
-
-    while running:
-        try:
-            line = sys.stdin.readline()
-        except OSError:
-            break
-        if line == "":
-            break
-        cmd = line.strip()
-        if cmd == "quit":
-            break
-        if cmd == "poll":
-            emit_snapshot()
-        elif cmd.startswith("apply "):
-            raw_json = cmd[6:].strip()
-            try:
-                spec = _parse_apply_json(raw_json)
-                _emit_json(apply_once(spec, interactive_root=True))
-            except (json.JSONDecodeError, ValueError) as exc:
-                _emit_json({
-                    "ok": False,
-                    "missing": False,
-                    "applied": False,
-                    "applyOk": False,
-                    "needsAuth": False,
-                    "mode": "error",
-                    "error": f"Invalid apply JSON: {str(exc)[:160]}",
-                    "fallback": read_fallback_sensors(),
-                    "ts": int(time.time() * 1000),
-                })
-
-    return 0
-
-
 def main():
     args = sys.argv[1:]
     if not args or args == ["--probe"]:
         _emit_json(probe_once())
         return 0
-    if args == ["--interactive"]:
-        return run_interactive()
-    if len(args) == 2 and args[0] == "--apply":
+    if len(args) == 2 and args[0] == "--apply-silent":
         try:
             spec = _parse_apply_json(args[1])
-            _emit_json(apply_once(spec, interactive_root=False))
+            _emit_json(apply_silent(spec))
         except (json.JSONDecodeError, ValueError) as exc:
             _emit_json({
                 "ok": False,
@@ -424,13 +372,14 @@ def main():
                 "applied": False,
                 "applyOk": False,
                 "needsAuth": False,
+                "helperInstalled": is_trusted_root_executable(TRUSTED_HELPER),
                 "mode": "error",
                 "error": f"Invalid apply JSON: {str(exc)[:160]}",
                 "fallback": read_fallback_sensors(),
                 "ts": int(time.time() * 1000),
             })
         return 0
-    sys.stderr.write("Usage: ryzenadj-reader.py [--probe | --interactive | --apply <json>]\n")
+    sys.stderr.write("Usage: ryzenadj-reader.py [--probe | --apply-silent <json>]\n")
     return 2
 
 

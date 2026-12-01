@@ -1,0 +1,107 @@
+#!/usr/bin/python3 -I
+"""Root-owned single-shot validator for bounded ryzenadj operations."""
+
+import os
+import re
+import stat
+import subprocess
+import sys
+
+RYZENADJ_BIN = "/usr/bin/ryzenadj"
+CMD_TIMEOUT_S = 5.0
+MAX_OUTPUT_BYTES = 65536
+
+LIMIT_BOUNDS = (
+    ("stapmW", 10, 100, "--stapm-limit", 1000),
+    ("fastW", 10, 120, "--fast-limit", 1000),
+    ("slowW", 10, 100, "--slow-limit", 1000),
+    ("tctlC", 55, 100, "--tctl-temp", 1),
+)
+
+PERF_MODES = {
+    "auto": None,
+    "power-saving": "--power-saving",
+    "max-performance": "--max-performance",
+}
+
+_INT_RE = re.compile(r"^[0-9]{2,3}$")
+
+
+def verify_ryzenadj_binary(path=RYZENADJ_BIN):
+    """Ensure /usr/bin/ryzenadj is a root-owned, non-group/world-writable regular file."""
+    if os.path.islink(path):
+        raise PermissionError("ryzenadj binary must not be a symlink")
+    st = os.stat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise PermissionError("ryzenadj binary is not a regular file")
+    if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+        raise PermissionError("ryzenadj binary permissions are unsafe")
+
+
+def validate_args(args):
+    """Validate single-shot CLI arguments against strict allowlist and bounds."""
+    if not args:
+        raise ValueError("Missing subcommand (expected 'info' or 'apply')")
+
+    subcmd = args[0]
+    if subcmd == "info":
+        if len(args) != 1:
+            raise ValueError("'info' takes no arguments")
+        return ["-i"]
+
+    if subcmd == "apply":
+        if len(args) != 6:
+            raise ValueError("'apply' requires <stapmW> <fastW> <slowW> <tctlC> <perfMode>")
+
+        flags = []
+        for idx, (name, lo, hi, cli_flag, mult) in enumerate(LIMIT_BOUNDS, start=1):
+            raw = args[idx]
+            if not _INT_RE.match(raw):
+                raise ValueError(f"Invalid integer for {name}")
+            val = int(raw, 10)
+            if val < lo or val > hi:
+                raise ValueError(f"{name} out of bounds ({lo}..{hi})")
+            flags.append(f"{cli_flag}={val * mult}")
+
+        perf_mode = args[5]
+        if perf_mode not in PERF_MODES:
+            raise ValueError("Invalid perfMode")
+        perf_flag = PERF_MODES[perf_mode]
+        if perf_flag is not None:
+            flags.append(perf_flag)
+
+        flags.append("-i")
+        return flags
+
+    raise ValueError(f"Unsupported subcommand: {subcmd[:32]}")
+
+
+def main():
+    try:
+        flags = validate_args(sys.argv[1:])
+    except ValueError as exc:
+        sys.stderr.write(f"oma-ryzenadj-helper: {exc}\n")
+        return 2
+
+    try:
+        verify_ryzenadj_binary(RYZENADJ_BIN)
+        proc = subprocess.run(
+            [RYZENADJ_BIN, *flags],
+            capture_output=True,
+            text=True,
+            timeout=CMD_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, PermissionError, subprocess.TimeoutExpired) as exc:
+        sys.stderr.write(f"oma-ryzenadj-helper: {str(exc)[:200]}\n")
+        return 1
+
+    if proc.stdout:
+        sys.stdout.write(proc.stdout[:MAX_OUTPUT_BYTES])
+    if proc.stderr:
+        sys.stderr.write(proc.stderr[:MAX_OUTPUT_BYTES])
+    return proc.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())
